@@ -28,14 +28,14 @@ final class Q3InfoServer {
     }
     
     @discardableResult
-    func updateInfo(server: Server) async throws -> Server {
+    func updateInfo(server: Server, game: SupportedGames) async throws -> Server {
         let response = try await socketWrapper.sendRequest()
         guard let serverInfo = Q3Parser.parseServer(response.data) else {
             return server
         }
         // Server is now a struct; mutating methods require a local var copy.
         var updated = server
-        updated.update(with: serverInfo)
+        updated.update(with: serverInfo, game: game)
         return updated
     }
 }

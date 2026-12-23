@@ -7,7 +7,7 @@
 
 import Foundation
 
-public enum SupportedGames: CaseIterable {
+public enum SupportedGames: CaseIterable, Sendable {
     
     case quake3
     case urbanTerror
@@ -44,7 +44,7 @@ public enum SupportedGames: CaseIterable {
         case .quake3:
             return Q3Coordinator()
         case .urbanTerror:
-            return Q3Coordinator()
+            return Q3Coordinator(game: .urbanTerror)
         }
     }
     
@@ -55,6 +55,20 @@ public enum SupportedGames: CaseIterable {
         case .urbanTerror:
             return MasterServer(hostname: "master.urbanterror.info", port: "27900")
         }
+    }
+
+    /// Each game numbers its modes differently.
+    func gametypeName(for number: Int) -> String {
+        let names: [Int: String]
+        switch self {
+        case .quake3:
+            names = [0: "ffa", 1: "tourney", 2: "ffa", 3: "tdm", 4: "ctf",
+                     5: "1fctf", 6: "overload", 7: "harvester"]
+        case .urbanTerror:
+            names = [0: "ffa", 1: "lms", 2: "ffa", 3: "tdm", 4: "ts", 5: "ftl", 6: "cah",
+                     7: "ctf", 8: "bomb", 9: "jump", 10: "freeze", 11: "gungame"]
+        }
+        return names[number] ?? "unknown"
     }
 
     public var launchArguments: String {

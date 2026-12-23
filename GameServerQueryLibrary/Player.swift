@@ -8,7 +8,7 @@
 
 import Foundation
 
-public struct Player: Identifiable, Sendable {
+public struct Player: Identifiable, Equatable, Sendable {
     /// A stable, per-instance unique identifier.  Using `name` caused SwiftUI
     /// identity collisions when two players shared the same name, leading to
     /// incorrect row rendering and missed updates.

@@ -26,7 +26,7 @@ public extension Server {
     }
     
     var isATeamMode: Bool {
-        return gametype == "ctf" || gametype == "tdm"
+        return ["tdm", "ctf", "1fctf", "overload", "harvester", "ts", "ftl", "cah", "bomb", "freeze"].contains(gametype)
     }
     
     var teamSpectator: Team? {

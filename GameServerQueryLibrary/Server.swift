@@ -14,7 +14,7 @@ import Foundation
 // data race. The `update` methods are marked `mutating` so call sites that
 // need to modify a server create a local var copy and return the result —
 // exactly the pattern already used by Q3InfoServer and Q3StatusServer.
-public struct Server: Identifiable, Sendable {
+public struct Server: Identifiable, Equatable, Sendable {
     public var id: String { hostname }
     public private(set) var ping: String = ""
     public private(set) var pingInt: Int = 0
@@ -25,6 +25,8 @@ public struct Server: Identifiable, Sendable {
     public private(set) var map: String = ""
     public private(set) var maxPlayers: String = ""
     public private(set) var currentPlayers: String = ""
+    /// Players who aren't bots, when the server reports it.
+    public private(set) var humanPlayers: Int?
     public private(set) var mod: String = ""
     public private(set) var gametype: String = ""
     public var rules: [Setting] = []
@@ -38,7 +40,7 @@ public struct Server: Identifiable, Sendable {
         self.hostname = "\(ip):\(port)"
     }
 
-    mutating func update(with serverInfo: [String: String]?) {
+    mutating func update(with serverInfo: [String: String]?, game: SupportedGames = .quake3) {
         guard let serverInfo = serverInfo, !serverInfo.isEmpty else {
             return
         }
@@ -60,24 +62,10 @@ public struct Server: Identifiable, Sendable {
         self.inGamePlayers = "\(self.currentPlayers) / \(self.maxPlayers)"
         self.mod = serverInfo["game"] ?? "baseq3"
 
-        if !gametype.isEmpty, let gtype = Int(gametype) {
-            switch gtype {
-            case 0, 2:
-                self.gametype = "ffa"
-            case 1:
-                self.gametype = "tourney"
-            case 3:
-                self.gametype = "tdm"
-            case 4:
-                self.gametype = "ctf"
-            default:
-                self.gametype = "unknown"
-            }
-        } else {
-            self.gametype = "unknown"
-        }
+        self.gametype = Int(gametype).map(game.gametypeName(for:)) ?? "unknown"
+        self.humanPlayers = serverInfo["g_humanplayers"].flatMap { Int($0) }
 
-        self.name = originalName.q3ColorDecoded
+        self.name = originalName.q3Cleaned
     }
 
     mutating func update(currentPlayers: String, map: String?, ping: String) {
@@ -98,13 +86,7 @@ extension Server: CustomStringConvertible {
     }
 }
 
-extension Server: Equatable {
-    public static func == (lhs: Server, rhs: Server) -> Bool {
-        lhs.id == rhs.id
-    }
-}
-
-public struct Setting: Identifiable, Sendable {
+public struct Setting: Identifiable, Equatable, Sendable {
     public var id: String { key + value }
     public let key: String
     public let value: String

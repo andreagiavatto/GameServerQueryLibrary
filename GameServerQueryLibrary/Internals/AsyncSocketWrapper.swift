@@ -8,23 +8,23 @@
 import Foundation
 import Network
 
-public final actor AsyncSocketWrapper: Sendable {
+/// Sends one UDP request and collects the reply. Each instance is used once:
+/// the connection is closed as soon as the request succeeds, fails, times out
+/// or is cancelled.
+public final actor AsyncSocketWrapper {
     private let requestMarker: [UInt8]
     private let host: NWEndpoint.Host
     private let port: NWEndpoint.Port
     private let connection: NWConnection
-    private nonisolated(unsafe) var sendRequestInitiated = false
-    private nonisolated(unsafe) var data = Data()
-    private nonisolated(unsafe) var startingTime: TimeInterval = 0
-    private let queue = DispatchQueue(label: "com.gameServerQueryLibrary.socketQueue")
-    private var timeoutTask: DispatchWorkItem?
-    private var continuation: CheckedContinuation<SocketResponse, Error>?
-    /// How long to wait for a UDP response before giving up.  500 ms was too
-    /// aggressive for servers with geographic distance or transient congestion.
-    /// Callers can pass a custom value; 2 s is a sensible real-world default.
     private let requestTimeout: TimeInterval
+    private let queue = DispatchQueue(label: "com.gameServerQueryLibrary.socketQueue")
 
-    private var requestInProgress = false
+    private var continuation: CheckedContinuation<[SocketResponse], Error>?
+    private var isLastPacket: @Sendable (Data) -> Bool = { _ in true }
+    private var responses: [SocketResponse] = []
+    private var sentAt: TimeInterval?
+    private var timeoutTask: Task<Void, Never>?
+    private var isFinished = false
 
     public init(
         requestMarker: [UInt8],
@@ -37,133 +37,115 @@ public final actor AsyncSocketWrapper: Sendable {
         self.port = port
         self.requestTimeout = timeout
         connection = NWConnection(host: host, port: port, using: .udp)
-        // Install the state handler before starting the connection so we cannot
-        // miss an early .ready transition that arrives before a Task could run.
         connection.stateUpdateHandler = { [weak self] newState in
-            Task {
-                await self?.handleNewState(newState)
-            }
+            Task { [weak self] in await self?.handleNewState(newState) }
         }
         connection.start(queue: queue)
     }
-    
+
+    /// Sends the request and returns the first packet of the reply.
     public func sendRequest() async throws -> SocketResponse {
-        guard !requestInProgress else {
-            throw SocketError.requestAlreadyInProgress
-        }
-        requestInProgress = true
-        data = Data()  // clear any stale bytes from a previous request
-        return try await withCheckedThrowingContinuation { continuation in
-            self.continuation = continuation
-            Task {
-                if connection.state == .ready {
-                    let data = Data(requestMarker)
-                    await sendRequest(data)
+        let packets = try await sendRequest(until: { _ in true })
+        guard let first = packets.first else { throw SocketError.unknown }
+        return first
+    }
+
+    /// Sends the request and collects packets until `isLastPacket` returns true.
+    /// If the timeout is reached first, returns the packets received so far, or
+    /// throws when there were none.
+    public func sendRequest(until isLastPacket: @escaping @Sendable (Data) -> Bool) async throws -> [SocketResponse] {
+        guard !isFinished else { throw SocketError.closed(nil) }
+        guard continuation == nil else { throw SocketError.requestAlreadyInProgress }
+        self.isLastPacket = isLastPacket
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                self.continuation = continuation
+                guard !Task.isCancelled else {
+                    finish(.failure(CancellationError()))
+                    return
                 }
+                // The clock starts now, not when the connection becomes ready, so
+                // a failed name lookup or missing network also times out.
+                startTimeout()
+                if connection.state == .ready { sendIfNeeded() }
             }
+        } onCancel: {
+            Task { await self.finish(.failure(CancellationError())) }
         }
     }
 
-    // Both finish methods nil out `continuation` immediately after resuming so
-    // a second call from a racing path (e.g. timeout + connection failure) is a
-    // safe no-op rather than a "tried to resume continuation more than once" crash.
-    // They also reset `requestInProgress` so the socket can be reused.
-    private func finish(with response: SocketResponse) async {
-        guard let continuation else { return }
-        self.continuation = nil
-        requestInProgress = false
-        continuation.resume(returning: response)
-    }
-
-    private func finish(with error: Error) async {
-        guard let continuation else { return }
-        self.continuation = nil
-        requestInProgress = false
-        continuation.resume(throwing: error)
-    }
-
-    private func cleanup() async {
-        continuation = nil
-        requestInProgress = false
-        invalidateTimer()
-        connection.cancel()
-    }
-    
-    private func handleNewState(_ state: NWConnection.State) async {
+    private func handleNewState(_ state: NWConnection.State) {
         switch state {
-            case .ready:
-                if requestInProgress {
-                    let data = Data(requestMarker)
-                    await sendRequest(data)
-                }
-            case .failed(let error):
-                await self.finish(with: error)
-            default:
-                break
+        case .ready:
+            sendIfNeeded()
+        case .failed(let error):
+            finish(.failure(error))
+        default:
+            break
         }
     }
-    
-    private func sendRequest(_ content: Data) async {
-        connection.send(content: content, completion: NWConnection.SendCompletion.contentProcessed(({ [weak self] error in
-            if let error {
-                Task { [weak self] in
-                    await self?.finish(with: error)
-                }
-            } else {
-                self?.startingTime = Date.timeIntervalSinceReferenceDate
-            }
-        })))
-        
-        await startTimer()
-        
-        listenForDatagrams()
+
+    private func sendIfNeeded() {
+        guard continuation != nil, sentAt == nil else { return }
+        sentAt = Date.timeIntervalSinceReferenceDate
+        connection.send(content: Data(requestMarker), completion: .contentProcessed({ [weak self] error in
+            guard let error else { return }
+            Task { [weak self] in await self?.finish(.failure(error)) }
+        }))
+        receiveNextPacket()
     }
-    
-    private func listenForDatagrams() {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 8_192) { (data, context, isComplete, error) in
-            Task { [weak self] in
-                guard let self else {
-                    return
-                }
-                if isComplete {
-                    if let data {
-                        self.data.append(data)
-                    }
-                    await self.invalidateTimer()
-                    let runningTime = ((Date.timeIntervalSinceReferenceDate - self.startingTime) * 1000).rounded()
-                    let response = SocketResponse(data: self.data, runningTime: Int(runningTime))
-                    await finish(with: response)
-                    return
-                }
-                if let error {
-                    NLog.error(error)
-                    await finish(with: error)
-                    return
-                } else if let data {
-                    self.data.append(data)
-                    await self.listenForDatagrams()
-                }
-            }
+
+    private func receiveNextPacket() {
+        connection.receiveMessage { [weak self] data, _, _, error in
+            // Taken here, before switching task, so the ping isn't inflated.
+            let receivedAt = Date.timeIntervalSinceReferenceDate
+            Task { [weak self] in await self?.handlePacket(data, error: error, receivedAt: receivedAt) }
         }
     }
-    
-    private func startTimer() async {
-        let timeoutTask = DispatchWorkItem(block: { @Sendable in
-            Task {
-                await self.timeout()
+
+    private func handlePacket(_ data: Data?, error: Error?, receivedAt: TimeInterval) {
+        guard continuation != nil else { return }
+        if let error {
+            finish(.failure(error))
+            return
+        }
+        if let data, !data.isEmpty {
+            let elapsed = ((receivedAt - (sentAt ?? receivedAt)) * 1000).rounded()
+            responses.append(SocketResponse(data: data, runningTime: Int(elapsed)))
+            if isLastPacket(data) {
+                finish(.success(responses))
+                return
             }
-        })
-        self.timeoutTask = timeoutTask
-        queue.asyncAfter(deadline: .now() + requestTimeout, execute: timeoutTask)
+        }
+        receiveNextPacket()
     }
-    
-    private func invalidateTimer() {
+
+    private func startTimeout() {
+        let seconds = requestTimeout
+        timeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await self?.handleTimeout()
+        }
+    }
+
+    private func handleTimeout() {
+        if responses.isEmpty {
+            finish(.failure(SocketError.timeout(host.debugDescription, port.rawValue)))
+        } else {
+            finish(.success(responses))
+        }
+    }
+
+    /// Resumes the caller at most once, then closes the connection.
+    private func finish(_ result: Result<[SocketResponse], Error>) {
+        guard let continuation else { return }
+        self.continuation = nil
+        isFinished = true
         timeoutTask?.cancel()
         timeoutTask = nil
-    }
-    
-    private func timeout() async {
-        await self.finish(with: SocketError.timeout(host.debugDescription, port.rawValue))
-        await self.cleanup()
+        connection.cancel()
+        continuation.resume(with: result)
     }
 }

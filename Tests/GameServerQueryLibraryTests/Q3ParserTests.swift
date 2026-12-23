@@ -6,6 +6,7 @@
 //  where the last server in every master-server response was silently dropped.
 //
 
+import Foundation
 import Testing
 @testable import GameServerQueryLibrary
 

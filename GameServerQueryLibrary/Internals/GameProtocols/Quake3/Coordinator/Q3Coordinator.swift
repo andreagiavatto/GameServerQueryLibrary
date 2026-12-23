@@ -6,9 +6,7 @@
 //
 //
 
-import Combine
 import Foundation
-import AsyncAlgorithms
 
 enum Q3Error: Error {
     case emptyServers
@@ -17,6 +15,14 @@ enum Q3Error: Error {
 }
 
 public final actor Q3Coordinator: Coordinator, Sendable {
+    private let game: SupportedGames
+    private let maxConcurrentQueries: Int
+
+    public init(game: SupportedGames = .quake3, maxConcurrentQueries: Int = 32) {
+        self.game = game
+        self.maxConcurrentQueries = maxConcurrentQueries
+    }
+
     public func getServersList(ip: String, port: String) async throws -> [Server] {
         do {
             guard let q3master = Q3Master(host: ip, port: port) else {
@@ -29,43 +35,44 @@ public final actor Q3Coordinator: Coordinator, Sendable {
         }
     }
     
+    /// Queries info and then status for each server, a limited number at a time.
+    /// Servers that never answer are left out; one that answers only the info
+    /// query is included without a ping. A failing server never ends the stream,
+    /// and dropping the stream cancels the remaining queries.
     public func fetchServersInfo(for servers: [Server]) -> AsyncThrowingStream<Server, Error> {
+        let limit = maxConcurrentQueries
         return AsyncThrowingStream { continuation in
-            // Set onTermination before starting the Task so it is always in
-            // place before the stream could possibly be finished or cancelled.
-            continuation.onTermination = { @Sendable status in
-                NLog.log("Stream terminated with status \(status)")
-            }
-            // [weak self] prevents a retain cycle: if the coordinator is
-            // released before all server queries complete, the Task finishes
-            // the stream cleanly rather than keeping the coordinator alive.
-            Task { [weak self] in
-                guard let self else {
-                    continuation.finish()
-                    return
-                }
-                // Previously errors thrown inside a bare Task {} were silently
-                // swallowed, leaving the stream open forever. The do-catch
-                // ensures the stream is always terminated, success or failure.
-                do {
-                    try await withThrowingTaskGroup(of: Server.self) { taskGroup in
-                        for server in servers {
-                            if !taskGroup.isCancelled {
-                                taskGroup.addTask {
-                                    return try await self.updateServerInfo(server)
-                                }
-                            }
-                        }
-                        for try await item in taskGroup {
-                            continuation.yield(item)
-                        }
-                        continuation.finish()
+            let task = Task {
+                await withTaskGroup(of: Server?.self) { group in
+                    var remaining = servers.makeIterator()
+                    for _ in 0..<limit {
+                        guard let server = remaining.next() else { break }
+                        group.addTask { await self.refresh(server) }
                     }
-                } catch {
-                    continuation.finish(throwing: error)
+                    while let result = await group.next() {
+                        if let result { continuation.yield(result) }
+                        if !Task.isCancelled, let server = remaining.next() {
+                            group.addTask { await self.refresh(server) }
+                        }
+                    }
                 }
+                continuation.finish()
             }
+            continuation.onTermination = { _ in task.cancel() }
         }
+    }
+
+    private func refresh(_ server: Server) async -> Server? {
+        guard let info = await retryingOnce({ try await self.updateServerInfo(server) }) else { return nil }
+        return await retryingOnce({ try await self.updateServerStatus(info) }) ?? info
+    }
+
+    /// UDP packets get lost, so one silent attempt doesn't mean the server is down.
+    private func retryingOnce(_ query: () async throws -> Server) async -> Server? {
+        for _ in 0..<2 where !Task.isCancelled {
+            if let result = try? await query() { return result }
+        }
+        return nil
     }
 
     public func updateServerInfo(_ server: Server) async throws -> Server {
@@ -73,7 +80,7 @@ public final actor Q3Coordinator: Coordinator, Sendable {
             return server
         }
         do {
-            return try await q3InfoServer.updateInfo(server: server)
+            return try await q3InfoServer.updateInfo(server: server, game: game)
         } catch {
             NLog.error(error)
             throw error

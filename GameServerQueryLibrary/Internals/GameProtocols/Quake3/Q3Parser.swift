@@ -10,46 +10,33 @@ import Foundation
 
 class Q3Parser: Parsable {
     private static let getServersResponseMarker: [UInt8] = [0xff, 0xff, 0xff, 0xff, 0x67, 0x65, 0x74, 0x73, 0x65, 0x72, 0x76, 0x65, 0x72, 0x73, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x5c] // YYYYgetserversResponse\
-    private static let eotMarker: [UInt8] = [0x5c, 0x45, 0x4f, 0x54] // \EOT
+    private static let endOfListEntry: [UInt8] = [0x45, 0x4f, 0x54, 0x00, 0x00, 0x00] // EOT\0\0\0
     private static let infoResponseMarker: [UInt8] = [0xff, 0xff, 0xff, 0xff, 0x69, 0x6e, 0x66, 0x6f, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x0a, 0x5c] // YYYYinfoResponse\n\
     private static let statusResponseMarker: [UInt8] = [0xff, 0xff, 0xff, 0xff, 0x73, 0x74, 0x61, 0x74, 0x75, 0x73, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x0a, 0x5c] // YYYYstatusResponse\n\
     
+    /// Reads one packet of a master server's reply. After the header, each server
+    /// is '\' + IP (4 bytes) + port (2 bytes), and the list ends with "\EOT\0\0\0".
     static func parseServers(_ data: Data) -> [String] {
-        var actualData = data
-        let asciiRep = asciiString(from: data)
-        let prefix = asciiString(from: getServersResponseMarker)
-        if asciiRep.starts(with: prefix) {
-            let actualDataStart = actualData.index(actualData.startIndex, offsetBy: getServersResponseMarker.count)
-            actualData = actualData.subdata(in: actualDataStart..<actualData.endIndex)
-        }
-        let suffix = asciiString(from: eotMarker)
-        if asciiRep.range(of: suffix, options: .backwards, range: nil, locale: nil) != nil {
-            let actualDataEnd = actualData.index(actualData.endIndex, offsetBy: -(eotMarker.count+3))
-            actualData = actualData.subdata(in: actualData.startIndex..<actualDataEnd)
-        }
-        
-        guard actualData.count > 0 else { return [] }
+        let bytes = [UInt8](data)
+        let header = getServersResponseMarker.dropLast()  // without the first '\'
+        guard bytes.starts(with: header) else { return [] }
 
-        // Each server entry is 4 bytes (IP) + 2 bytes (port) = 6 bytes of data.
-        // All entries except the last are followed by a 1-byte '\' separator,
-        // making them 7 bytes wide. The final entry has no trailing separator
-        // (it was consumed by the EOT sequence), so it is exactly 6 bytes.
-        // The old loop fired only at i % 7 == 0 (i > 0), which required i to
-        // reach len — but len = 7*(N-1)+6 = 7N-1, so i=7*(N-1) was the last
-        // trigger and the Nth server was always silently dropped.
-        let len = actualData.count
         var servers = [String]()
-        var offset = 0
-        while offset + 6 <= len {
-            let chunkSize = min(7, len - offset)
-            let s = actualData.index(actualData.startIndex, offsetBy: offset)
-            let e = actualData.index(s, offsetBy: chunkSize)
-            servers.append(parseServerData(actualData.subdata(in: s..<e)))
+        var offset = header.count
+        while offset + 7 <= bytes.count, bytes[offset] == 0x5c {
+            let entry = bytes[(offset + 1)..<(offset + 7)]
+            if entry.elementsEqual(endOfListEntry) { break }
+            servers.append(parseServerData(Data(entry)))
             offset += 7
         }
         return servers
     }
-    
+
+    /// True for the packet that ends a master server's reply.
+    static func isEndOfServerList(_ data: Data) -> Bool {
+        data.suffix(7).elementsEqual([0x5c] + endOfListEntry)
+    }
+
     static func parseServer(_ data: Data) -> [String: String]? {
         
         guard data.count > 0 else {
@@ -65,30 +52,8 @@ class Q3Parser: Parsable {
             infoResponse = String(infoResponse[actualDataStart...])
         }
         
-        var info = infoResponse.components(separatedBy: "\\")
-        info = info.filter { !$0.isEmpty }
-        var keys = [String]()
-        var values = [String]()
-        
-        for (index, element) in info.enumerated() {
-            if index % 2 == 0 {
-                keys.append(element)
-            } else {
-                values.append(element)
-            }
-        }
-        
-        if keys.count == values.count {
-            
-            var infoDict = [String: String]()
-            keys.enumerated().forEach { (i) -> () in
-                infoDict[i.element] = values[i.offset]
-            }
-            
-            return infoDict
-        }
-        
-        return nil
+        return Dictionary(parsePairs(infoResponse).map { ($0.key, $0.value) },
+                          uniquingKeysWith: { _, last in last })
     }
     
     static func parseServerStatus(_ data: Data) -> (rules: [Setting], players: [Player])? {
@@ -117,29 +82,21 @@ class Q3Parser: Parsable {
             let playersStatus = Array(playerStrings)
             players = parsePlayersStatus(playersStatus)
         }
-        var status = serverStatus.components(separatedBy: "\\")
-        status = status.filter { !$0.isEmpty }
-        var keys = [String]()
-        var values = [String]()
-        
-        for (index, element) in status.enumerated() {
-            if index % 2 == 0 {
-                keys.append(element)
-            } else {
-                values.append(element)
-            }
-        }
-        
-        if keys.count == values.count {
-            keys.enumerated().forEach { (i) -> () in
-                rules.append(Setting(key: i.element, value: values[i.offset]))
-            }
-        }
+        rules = parsePairs(serverStatus)
         
         return (rules, players)
     }
     
     // MARK: - Private methods
+
+    /// Splits "\key\value\key\value" into settings. A blank value is kept, so the
+    /// keys after it stay matched to their own values.
+    private static func parsePairs(_ text: String) -> [Setting] {
+        let parts = Array(text.components(separatedBy: "\\").drop(while: \.isEmpty))
+        return stride(from: 0, to: parts.count, by: 2).map { index in
+            Setting(key: parts[index], value: index + 1 < parts.count ? parts[index + 1] : "")
+        }
+    }
     
     private static func parseServerData(_ data: Data) -> String {
         // Layout: byte[0..3] = IP octets, byte[4..5] = port (big-endian),

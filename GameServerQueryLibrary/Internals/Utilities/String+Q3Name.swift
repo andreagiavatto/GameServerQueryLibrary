@@ -10,37 +10,21 @@ import Foundation
 
 public extension String {
 
-    // Compiled once at class-load time and reused for every call.
-    // NSRegularExpression is thread-safe for concurrent matching once compiled,
-    // so a shared static is correct here.
-    private static let q3SimpleColorRegex = try! NSRegularExpression(
-        pattern: "\\^+[0-9]", options: .caseInsensitive)
-    private static let q3BgColorRegex = try! NSRegularExpression(
-        pattern: "\\^+[0-9A-Z]{6}", options: .caseInsensitive)
-    private static let q3BlinkRegex = try! NSRegularExpression(
-        pattern: "\\^+[a-z]", options: .caseInsensitive)
+    // Compiled once and reused; NSRegularExpression is safe for concurrent matching.
+    // Matches "^" plus one letter or digit, or CPMA's "^x" plus six hex digits.
+    private static let q3ColorRegex = try! NSRegularExpression(
+        pattern: "\\^+(?:x[0-9A-Fa-f]{6}|[0-9A-Za-z])")
 
     var q3ColorDecoded: String {
-        guard !self.isEmpty else { return self }
+        String.q3ColorRegex.stringByReplacingMatches(
+            in: self, options: [], range: NSRange(location: 0, length: utf16.count), withTemplate: "")
+    }
 
-        // NSRegularExpression requires the UTF-16 length (NSString.length),
-        // not the Swift Character count, for its NSRange parameter.
-        var result = self
-        var nsResult = result as NSString
-        result = String.q3SimpleColorRegex.stringByReplacingMatches(
-            in: result, options: [], range: NSRange(location: 0, length: nsResult.length),
-            withTemplate: "")  // strips ^0 … ^9 colour codes
-
-        nsResult = result as NSString
-        result = String.q3BgColorRegex.stringByReplacingMatches(
-            in: result, options: [], range: NSRange(location: 0, length: nsResult.length),
-            withTemplate: "")  // strips ^RRGGBB background colour codes
-
-        nsResult = result as NSString
-        result = String.q3BlinkRegex.stringByReplacingMatches(
-            in: result, options: [], range: NSRange(location: 0, length: nsResult.length),
-            withTemplate: "")  // strips ^a … ^z style codes (blink, bold, etc.)
-
-        return result
+    /// `q3ColorDecoded` without control characters, stray carets or repeated spaces.
+    var q3Cleaned: String {
+        let visible = q3ColorDecoded.unicodeScalars.filter {
+            $0 != "^" && ($0.properties.isWhitespace || !CharacterSet.controlCharacters.contains($0))
+        }
+        return String(String.UnicodeScalarView(visible)).split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 }

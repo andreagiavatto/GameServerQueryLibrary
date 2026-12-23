@@ -23,12 +23,14 @@ final class Q3Master {
         guard let serverPort = UInt16(port), let port = NWEndpoint.Port(rawValue: serverPort) else {
             return nil
         }
-        socketWrapper = AsyncSocketWrapper(requestMarker: getServersRequestMarker, host: host, port: port)
+        socketWrapper = AsyncSocketWrapper(requestMarker: getServersRequestMarker, host: host, port: port, timeout: 5)
     }
     
     func getServers() async throws -> [Server] {
-        let response = try await socketWrapper.sendRequest()
-        let ips = Q3Parser.parseServers(response.data)
+        // Long lists arrive in several packets; the last one carries the end marker.
+        let packets = try await socketWrapper.sendRequest(until: { Q3Parser.isEndOfServerList($0) })
+        var seen = Set<String>()
+        let ips = packets.flatMap { Q3Parser.parseServers($0.data) }.filter { seen.insert($0).inserted }
         let servers: [Server] = ips.compactMap { ip in
             let address: [String] = ip.components(separatedBy: ":")
             guard address.count == 2 else {
