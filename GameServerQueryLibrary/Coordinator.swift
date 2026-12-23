@@ -9,7 +9,20 @@ import Foundation
 
 public protocol Coordinator: Actor {
     func getServersList(ip: String, port: String) async throws -> [Server]
+    func checkServers(_ servers: [Server]) -> AsyncStream<ServerCheck>
     func fetchServersInfo(for servers: [Server]) -> AsyncThrowingStream<Server, Error>
     func updateServerInfo(_ server: Server) async throws -> Server
     func updateServerStatus(_ server: Server) async throws -> Server
+}
+
+/// The outcome of querying one server.
+public struct ServerCheck: Sendable {
+    public let id: Server.ID
+    /// The updated server, or `nil` when it didn't answer.
+    public let server: Server?
+
+    public init(id: Server.ID, server: Server?) {
+        self.id = id
+        self.server = server
+    }
 }

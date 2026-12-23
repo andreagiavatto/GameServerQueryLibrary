@@ -40,6 +40,15 @@ public struct Server: Identifiable, Equatable, Sendable {
         self.hostname = "\(ip):\(port)"
     }
 
+    /// A server described by its reply to an info query, such as
+    /// `["hostname": "…", "mapname": "…", "sv_maxclients": "16", "clients": "3", "gametype": "4"]`.
+    public init(ip: String, port: String, info: [String: String], ping: Int = 0, game: SupportedGames = .quake3) {
+        self.init(ip: ip, port: port)
+        update(with: info, game: game)
+        self.ping = "\(ping)"
+        self.pingInt = ping
+    }
+
     mutating func update(with serverInfo: [String: String]?, game: SupportedGames = .quake3) {
         guard let serverInfo = serverInfo, !serverInfo.isEmpty else {
             return
@@ -62,10 +71,18 @@ public struct Server: Identifiable, Equatable, Sendable {
         self.inGamePlayers = "\(self.currentPlayers) / \(self.maxPlayers)"
         self.mod = serverInfo["game"] ?? "baseq3"
 
-        self.gametype = Int(gametype).map(game.gametypeName(for:)) ?? "unknown"
+        self.gametype = Int(gametype).map { game.gametypeName(for: $0, mod: mod) } ?? "unknown"
         self.humanPlayers = serverInfo["g_humanplayers"].flatMap { Int($0) }
 
         self.name = originalName.q3Cleaned
+    }
+
+    /// OSP plays Freeze Tag as team deathmatch with `server_freezetag` set, so
+    /// the mode number alone can't tell them apart.
+    mutating func refineGametype() {
+        guard mod.isOSP, ["tdm", "freeze"].contains(gametype) else { return }
+        let freezeTag = rules.first { $0.key.lowercased() == "server_freezetag" }?.value
+        gametype = ["1", "2"].contains(freezeTag) ? "freeze" : "tdm"
     }
 
     mutating func update(currentPlayers: String, map: String?, ping: String) {

@@ -57,8 +57,10 @@ public enum SupportedGames: CaseIterable, Sendable {
         }
     }
 
-    /// Each game numbers its modes differently.
-    func gametypeName(for number: Int) -> String {
+    /// Each game numbers its modes differently, and so do some mods: OSP's mode 5
+    /// is Clan Arena, not One Flag CTF.
+    func gametypeName(for number: Int, mod: String = "") -> String {
+        if self == .quake3, mod.isOSP, number == 5 { return "ca" }
         let names: [Int: String]
         switch self {
         case .quake3:
@@ -74,4 +76,9 @@ public enum SupportedGames: CaseIterable, Sendable {
     public var launchArguments: String {
         return "+connect"
     }
+}
+
+extension String {
+    /// True for the OSP mod and its descendants, such as OSP2.
+    var isOSP: Bool { lowercased().hasPrefix("osp") }
 }

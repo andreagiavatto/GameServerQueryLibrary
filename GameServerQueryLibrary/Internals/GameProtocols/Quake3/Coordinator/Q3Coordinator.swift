@@ -35,26 +35,40 @@ public final actor Q3Coordinator: Coordinator, Sendable {
         }
     }
     
-    /// Queries info and then status for each server, a limited number at a time.
-    /// Servers that never answer are left out; one that answers only the info
-    /// query is included without a ping. A failing server never ends the stream,
-    /// and dropping the stream cancels the remaining queries.
-    public func fetchServersInfo(for servers: [Server]) -> AsyncThrowingStream<Server, Error> {
+    /// Queries info and then status for each server, in the order given and a
+    /// limited number at a time. Every server is reported once, including those
+    /// that never answer, so callers can show progress. One that answers only the
+    /// info query is included without a ping. Dropping the stream cancels the
+    /// remaining queries.
+    public func checkServers(_ servers: [Server]) -> AsyncStream<ServerCheck> {
         let limit = maxConcurrentQueries
+        return AsyncStream { continuation in
+            let task = Task {
+                await withTaskGroup(of: ServerCheck.self) { group in
+                    var remaining = servers.makeIterator()
+                    func addNext() {
+                        guard let server = remaining.next() else { return }
+                        group.addTask { ServerCheck(id: server.id, server: await self.refresh(server)) }
+                    }
+                    for _ in 0..<limit { addNext() }
+                    while let check = await group.next() {
+                        continuation.yield(check)
+                        if !Task.isCancelled { addNext() }
+                    }
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// Like `checkServers`, but leaves out the servers that never answer.
+    public func fetchServersInfo(for servers: [Server]) -> AsyncThrowingStream<Server, Error> {
+        let checks = checkServers(servers)
         return AsyncThrowingStream { continuation in
             let task = Task {
-                await withTaskGroup(of: Server?.self) { group in
-                    var remaining = servers.makeIterator()
-                    for _ in 0..<limit {
-                        guard let server = remaining.next() else { break }
-                        group.addTask { await self.refresh(server) }
-                    }
-                    while let result = await group.next() {
-                        if let result { continuation.yield(result) }
-                        if !Task.isCancelled, let server = remaining.next() {
-                            group.addTask { await self.refresh(server) }
-                        }
-                    }
+                for await check in checks {
+                    if let server = check.server { continuation.yield(server) }
                 }
                 continuation.finish()
             }

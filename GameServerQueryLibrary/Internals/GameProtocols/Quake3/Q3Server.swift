@@ -64,6 +64,7 @@ final class Q3StatusServer {
         var updated = server
         updated.rules = serverStatus.rules
         updated.players = serverStatus.players
+        updated.refineGametype()
         updated.update(
             currentPlayers: String(serverStatus.players.count),
             map: serverStatus.rules.first(where: { $0.key == "mapname" })?.value,
