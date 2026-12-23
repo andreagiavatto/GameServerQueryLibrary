@@ -27,6 +27,8 @@ public struct Server: Identifiable, Equatable, Sendable {
     public private(set) var currentPlayers: String = ""
     /// Players who aren't bots, when the server reports it.
     public private(set) var humanPlayers: Int?
+    /// Whether joining needs a password, when the info reply says so.
+    public private(set) var needsPassword: Bool?
     public private(set) var mod: String = ""
     public private(set) var gametype: String = ""
     public var rules: [Setting] = []
@@ -45,8 +47,7 @@ public struct Server: Identifiable, Equatable, Sendable {
     public init(ip: String, port: String, info: [String: String], ping: Int = 0, game: SupportedGames = .quake3) {
         self.init(ip: ip, port: port)
         update(with: info, game: game)
-        self.ping = "\(ping)"
-        self.pingInt = ping
+        update(ping: ping)
     }
 
     mutating func update(with serverInfo: [String: String]?, game: SupportedGames = .quake3) {
@@ -73,6 +74,7 @@ public struct Server: Identifiable, Equatable, Sendable {
 
         self.gametype = Int(gametype).map { game.gametypeName(for: $0, mod: mod) } ?? "unknown"
         self.humanPlayers = serverInfo["g_humanplayers"].flatMap { Int($0) }
+        self.needsPassword = serverInfo["g_needpass"].map { $0 == "1" }
 
         self.name = originalName.q3Cleaned
     }
@@ -83,6 +85,20 @@ public struct Server: Identifiable, Equatable, Sendable {
         guard mod.isOSP, ["tdm", "freeze"].contains(gametype) else { return }
         let freezeTag = rules.first { $0.key.lowercased() == "server_freezetag" }?.value
         gametype = ["1", "2"].contains(freezeTag) ? "freeze" : "tdm"
+    }
+
+    /// Takes over an earlier reply's settings and players when this one came
+    /// without them. The player count stays the current one.
+    public mutating func keepDetails(of earlier: Server) {
+        guard rules.isEmpty, !earlier.rules.isEmpty else { return }
+        rules = earlier.rules
+        if Int(currentPlayers) != 0 { players = earlier.players }
+        refineGametype()
+    }
+
+    mutating func update(ping: Int) {
+        self.ping = "\(ping)"
+        self.pingInt = ping
     }
 
     mutating func update(currentPlayers: String, map: String?, ping: String) {

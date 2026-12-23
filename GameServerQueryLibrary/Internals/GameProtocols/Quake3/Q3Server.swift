@@ -36,6 +36,7 @@ final class Q3InfoServer {
         // Server is now a struct; mutating methods require a local var copy.
         var updated = server
         updated.update(with: serverInfo, game: game)
+        updated.update(ping: response.runningTime)
         return updated
     }
 }

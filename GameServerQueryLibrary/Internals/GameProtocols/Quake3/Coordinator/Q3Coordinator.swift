@@ -35,12 +35,15 @@ public final actor Q3Coordinator: Coordinator, Sendable {
         }
     }
     
-    /// Queries info and then status for each server, in the order given and a
-    /// limited number at a time. Every server is reported once, including those
-    /// that never answer, so callers can show progress. One that answers only the
-    /// info query is included without a ping. Dropping the stream cancels the
+    /// Queries info for each server, in the order given and a limited number at a
+    /// time, and then status for those with players. Every server is reported once,
+    /// including those that never answer, so callers can show progress. An empty
+    /// server, or one that answers only the info query, has no rules or players.
+    ///
+    /// A query without an answer is repeated once for the servers in `retrying`,
+    /// or for all of them when it is `nil`. Dropping the stream cancels the
     /// remaining queries.
-    public func checkServers(_ servers: [Server]) -> AsyncStream<ServerCheck> {
+    public func checkServers(_ servers: [Server], retrying: Set<Server.ID>?) -> AsyncStream<ServerCheck> {
         let limit = maxConcurrentQueries
         return AsyncStream { continuation in
             let task = Task {
@@ -48,7 +51,10 @@ public final actor Q3Coordinator: Coordinator, Sendable {
                     var remaining = servers.makeIterator()
                     func addNext() {
                         guard let server = remaining.next() else { return }
-                        group.addTask { ServerCheck(id: server.id, server: await self.refresh(server)) }
+                        let attempts = retrying?.contains(server.id) ?? true ? 2 : 1
+                        group.addTask {
+                            ServerCheck(id: server.id, server: await self.refresh(server, attempts: attempts))
+                        }
                     }
                     for _ in 0..<limit { addNext() }
                     while let check = await group.next() {
@@ -76,14 +82,16 @@ public final actor Q3Coordinator: Coordinator, Sendable {
         }
     }
 
-    private func refresh(_ server: Server) async -> Server? {
-        guard let info = await retryingOnce({ try await self.updateServerInfo(server) }) else { return nil }
-        return await retryingOnce({ try await self.updateServerStatus(info) }) ?? info
+    private func refresh(_ server: Server, attempts: Int) async -> Server? {
+        guard let info = await firstAnswer(attempts, { try await self.updateServerInfo(server) }) else { return nil }
+        // Most servers are empty, and their details can wait until one is selected.
+        guard Int(info.currentPlayers) != 0 else { return info }
+        return await firstAnswer(attempts, { try await self.updateServerStatus(info) }) ?? info
     }
 
     /// UDP packets get lost, so one silent attempt doesn't mean the server is down.
-    private func retryingOnce(_ query: () async throws -> Server) async -> Server? {
-        for _ in 0..<2 where !Task.isCancelled {
+    private func firstAnswer(_ attempts: Int, _ query: () async throws -> Server) async -> Server? {
+        for _ in 0..<attempts where !Task.isCancelled {
             if let result = try? await query() { return result }
         }
         return nil
